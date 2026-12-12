@@ -68,6 +68,10 @@ async fn monitor_connection(
         else {
             continue;
         };
+        if observed.get("recovery_failed").and_then(Value::as_bool) == Some(true) {
+            owned_operations = None;
+            continue;
+        }
         match observed.get("status").and_then(Value::as_str) {
             Some("connected") if observed.get("owned").and_then(Value::as_bool) == Some(true) => {
                 owned_operations = Some(
@@ -245,12 +249,14 @@ async fn reconnect_after_resume(
         if !was_active && !store.auto_connect_enabled() {
             return;
         }
-        if backend
+        let Ok(observed) = backend
             .request(LIFECYCLE_CLIENT_ID, "connection.observe", json!({}))
             .await
-            .is_err()
-        {
+        else {
             continue;
+        };
+        if observed.get("recovery_failed").and_then(Value::as_bool) == Some(true) {
+            return;
         }
         if vpn_is_active(&state_rx.borrow())
             || connection_sequence_interrupted(

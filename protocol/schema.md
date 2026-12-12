@@ -193,6 +193,21 @@ observable `store` operation domain, atomic same-directory replacement, a 1 MiB 
 the user. Existing Qt `connection-store.json` data is imported once without modifying or deleting
 the source, then copied into the first known account scope.
 
+## Recovery of a stale tunnel
+
+The backend requests status through the encrypted Local Agent channel about once
+per minute. A closed channel or five minutes without a healthy response can
+trigger recovery of an owned tunnel. Recovery uses cached, verified endpoints
+and the original connection settings. Automatic targets prefer untried servers
+within the same filters. A pinned server remains pinned.
+
+Recovery runs as one cancellable `connection.connect` operation with up to
+three attempts. Five minutes of healthy responses restores the attempt budget.
+The kill switch stays active when enabled. An exhausted recovery publishes
+`connection.error_code = "stale_connection"` and
+`connection.observe.result.recovery_failed = true`. An explicit disconnect
+ends recovery and releases the standard kill switch.
+
 ## Passive bootstrap invariants
 
 Startup loads the private session and saved policy, reconciles owned protection

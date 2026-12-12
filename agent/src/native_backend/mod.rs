@@ -15,6 +15,7 @@ mod server_validation;
 mod session_bootstrap;
 mod settings_store;
 mod split_tunnel;
+mod stale_tunnel;
 mod support;
 mod system_launch;
 mod telemetry;
@@ -272,6 +273,8 @@ struct NativeRuntime {
     fido_operation: Mutex<Option<Arc<fido2::FidoOperation>>>,
     local_agent: Mutex<Option<RunningAgent>>,
     local_agent_snapshot: RwLock<AgentSnapshot>,
+    recovery_failure: RwLock<Option<String>>,
+    recovery_block: AtomicBool,
     owned_connection_uuid: Mutex<Option<String>>,
     split_available: AtomicBool,
     destination_policy_available: AtomicBool,
@@ -342,6 +345,8 @@ async fn run(mut rx: mpsc::Receiver<BackendRequest>, events: EventSink) {
         fido_operation: Mutex::new(None),
         local_agent: Mutex::new(None),
         local_agent_snapshot: RwLock::new(AgentSnapshot::default()),
+        recovery_failure: RwLock::new(None),
+        recovery_block: AtomicBool::new(false),
         owned_connection_uuid: Mutex::new(None),
         split_available: AtomicBool::new(false),
         destination_policy_available: AtomicBool::new(false),
@@ -509,6 +514,11 @@ impl NativeRuntime {
                 {
                     continue;
                 }
+                // Don't reinstall a bypass from an observation made just
+                // before recovery or disconnect removes the old tunnel.
+                let Ok(_network) = runtime.network_write.try_lock() else {
+                    continue;
+                };
                 let observation = match runtime.observe_blocking().await {
                     Ok(observation) => observation,
                     Err(_) => continue,
@@ -1177,7 +1187,10 @@ impl NativeRuntime {
         self.events
             .stage("account.logout", "auth.disconnecting", false);
         let observation = self.observe_blocking().await?;
-        if observation.state != TunnelState::Disconnected && observation.owned {
+        if observation.owned
+            || self.recovery_block.load(Ordering::Acquire)
+            || self.recovery_failure.read().await.is_some()
+        {
             let _network = self.network_write.lock().await;
             self.disconnect_inner().await?;
         }
@@ -2277,12 +2290,23 @@ impl NativeRuntime {
             "observation_known": true,
             "status": tunnel_state_name(observation.state),
             "owned": observation.owned,
+            "recovery_failed": self.recovery_failure.read().await.is_some(),
             "connector_initialized": true,
         }))
     }
 
     async fn connection_connect(self: &Arc<Self>, params: Value) -> NativeResult<Value> {
         let attempt = self.connection_attempt.fetch_add(1, Ordering::SeqCst) + 1;
+        self.prepare_connection(attempt).await?;
+        self.connect_tunnel(
+            params,
+            attempt,
+            &mut stale_tunnel::RecoveryBudget::default(),
+        )
+        .await
+    }
+
+    async fn prepare_connection(self: &Arc<Self>, attempt: u64) -> NativeResult<()> {
         // Token refresh must finish persisting rotated credentials even if the
         // user cancels the tunnel. Detach only this preparation work; it cannot
         // create a tunnel or change NetworkManager configuration.
@@ -2295,9 +2319,17 @@ impl NativeRuntime {
         });
         tokio::select! {
             biased;
-            error = self.wait_for_connection_cancel(attempt) => return Err(error),
-            prepared = preparation => prepared.map_err(join_error)??,
+            error = self.wait_for_connection_cancel(attempt) => Err(error),
+            prepared = preparation => prepared.map_err(join_error)?,
         }
+    }
+
+    async fn connect_tunnel(
+        self: &Arc<Self>,
+        params: Value,
+        attempt: u64,
+        budget: &mut stale_tunnel::RecoveryBudget,
+    ) -> NativeResult<Value> {
         let profile_id = connection_profile_id(&params)?;
         let _guest_idle = tokio::select! {
             biased;
@@ -2325,7 +2357,7 @@ impl NativeRuntime {
             let (settings, protocol, profile_settings_applied) =
                 effective_connection_settings(&params, &global_settings, tier)?;
             let excluded_locations = self.events.store.excluded_locations();
-            let target = catalog.select(
+            let target = catalog.select_for_recovery(
                 &params,
                 tier,
                 &excluded_locations,
@@ -2334,6 +2366,7 @@ impl NativeRuntime {
                 } else {
                     ""
                 },
+                &budget.failed_servers,
             )?;
             (
                 target,
@@ -2348,13 +2381,26 @@ impl NativeRuntime {
         let current = self.observe_blocking().await?;
         self.check_connection_attempt(attempt)?;
         let owned_uuid = self.owned_connection_uuid.lock().await.clone();
-        if let Some(uuid) = replacement_connection_uuid(&current, owned_uuid.as_deref())? {
+        let recovering = !budget.failed_servers.is_empty();
+        let retaining_block = recovering || self.recovery_block.load(Ordering::Acquire);
+        let replacement = replacement_connection_uuid(&current, owned_uuid.as_deref())?
+            .or_else(|| if recovering { owned_uuid } else { None });
+        if recovering {
+            budget.record_failed_server(target.logical.name.clone());
+            self.ensure_recovery_protection(&global_settings).await?;
+        }
+        if let Some(uuid) = replacement {
             // Profile, recent and location selection are replacement actions in
             // Proton's clients. Keep them a single foreground operation while
             // still refusing to tear down a tunnel owned by another client.
             self.events
                 .stage("connection.connect", "tunnel.disconnecting", true);
-            self.disconnect_owned_inner(&uuid).await?;
+            if retaining_block && !recovering {
+                self.ensure_recovery_protection(&global_settings).await?;
+            }
+            self.check_connection_attempt(attempt)?;
+            self.teardown_owned_connection(&uuid, retaining_block)
+                .await?;
             if self.observe_blocking().await?.state != TunnelState::Disconnected {
                 return Err(NativeError::new(
                     "disconnect_failed",
@@ -2363,14 +2409,6 @@ impl NativeRuntime {
                 .retryable(true));
             }
         }
-        let profile = VpnProfile::new(
-            &target,
-            &protocol,
-            &session,
-            &client_config,
-            &settings,
-            profile_id.clone(),
-        )?;
         let conflict_network = self.network.clone();
         let network_conflicts = tokio::task::spawn_blocking(move || {
             conflict_network
@@ -2385,6 +2423,20 @@ impl NativeRuntime {
             self.restore_global_destination_policy().await?;
             return Err(error);
         }
+        let profile = match VpnProfile::new(
+            &target,
+            &protocol,
+            &session,
+            &client_config,
+            &settings,
+            profile_id.clone(),
+        ) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.restore_global_destination_policy().await?;
+                return Err(error);
+            }
+        };
         self.events
             .stage("connection.connect", "tunnel.connecting", true);
         self.events.emit(
@@ -2398,7 +2450,7 @@ impl NativeRuntime {
                 "secure_core": target.logical.features & models::FEATURE_SECURE_CORE != 0,
                 "error": null,
                 "error_code": null,
-                "network_conflicts": network_conflicts.clone(),
+                "network_conflicts": [],
             }),
         );
 
@@ -2408,21 +2460,27 @@ impl NativeRuntime {
         let ipv6_leak_protection = settings.ipv6_leak_protection;
         let server_ip = target.physical.entry_ip.clone();
         let activation = tokio::task::spawn_blocking(move || {
-            network.reconcile_kill_switch(
+            if let Err(error) = network.reconcile_kill_switch(
                 kill_switch_mode,
                 true,
                 Some(&server_ip),
                 ipv6_leak_protection,
-            )?;
+            ) {
+                profile_for_connect.cleanup_credentials();
+                return Err(error);
+            }
             match network.connect(&profile_for_connect) {
                 Ok(activation) => Ok(activation),
-                Err(error) => {
-                    let _ = network.reconcile_kill_switch(
+                Err(mut error) => {
+                    profile_for_connect.cleanup_credentials();
+                    if let Err(cleanup) = network.finish_tunnel_protection(
                         kill_switch_mode,
-                        false,
+                        retaining_block,
                         Some(&server_ip),
                         ipv6_leak_protection,
-                    );
+                    ) {
+                        error.details = Some(json!({"protection_cleanup_error": cleanup.message}));
+                    }
                     Err(error)
                 }
             }
@@ -2451,7 +2509,7 @@ impl NativeRuntime {
                         "secure_core": target.logical.features & models::FEATURE_SECURE_CORE != 0,
                         "error": error.message.clone(),
                         "error_code": error.code.clone(),
-                        "network_conflicts": network_conflicts.clone(),
+                        "network_conflicts": [],
                     }),
                 );
                 return Err(error);
@@ -2475,9 +2533,15 @@ impl NativeRuntime {
                     "VPN connection attempt was cancelled",
                 ));
             }
-            let observation = self.observe_blocking().await?;
+            let observation = match self.observe_blocking().await {
+                Ok(observation) => observation,
+                Err(error) => {
+                    self.cleanup_owned_connection(profile.uuid()).await;
+                    return Err(error);
+                }
+            };
             match observation.state {
-                TunnelState::Connected => {
+                TunnelState::Connected if observation.uuid.as_deref() == Some(profile.uuid()) => {
                     if let Err(error) = self
                         .reconcile_split_kill_switch_bypass(&settings, true)
                         .await
@@ -2517,7 +2581,10 @@ impl NativeRuntime {
                     let readiness = tokio::select! {
                         biased;
                         error = self.wait_for_connection_cancel(attempt) => Ok(Err(error)),
-                        result = tokio::time::timeout(LOCAL_AGENT_READY_TIMEOUT, wait_for_local_agent_ready(&mut updates)) => result,
+                        result = tokio::time::timeout_at(
+                            deadline.min(Instant::now() + LOCAL_AGENT_READY_TIMEOUT).into(),
+                            wait_for_local_agent_ready(&mut updates),
+                        ) => result,
                     };
                     let ready = match readiness {
                         Ok(Ok(snapshot)) => snapshot,
@@ -2534,10 +2601,19 @@ impl NativeRuntime {
                             .retryable(true));
                         }
                     };
+                    if let Err(error) = self.check_connection_attempt(attempt) {
+                        self.cleanup_owned_connection(profile.uuid()).await;
+                        return Err(error);
+                    }
                     *self.local_agent_snapshot.write().await = ready;
-                    tokio::spawn(Arc::clone(self).watch_local_agent(updates, attempt));
+                    *self.recovery_failure.write().await = None;
+                    self.recovery_block.store(false, Ordering::Release);
+                    self.start_tunnel_watch(updates, attempt, params, budget.clone());
                     self.emit_connection(&observation, None).await;
                     self.emit_features().await;
+                    if retaining_block {
+                        self.emit_backend_state(None).await;
+                    }
                     return Ok(json!({
                         "accepted": true,
                         "server": target.logical.serialized(),
@@ -2545,6 +2621,15 @@ impl NativeRuntime {
                         "profile_settings_applied": profile_settings_applied,
                         "secure_core": target.logical.features & models::FEATURE_SECURE_CORE != 0,
                     }));
+                }
+                TunnelState::Connecting | TunnelState::Connected | TunnelState::Error
+                    if observation.uuid.as_deref() != Some(profile.uuid()) =>
+                {
+                    self.cleanup_owned_connection(profile.uuid()).await;
+                    return Err(NativeError::new(
+                        "connection_active",
+                        "Another VPN connection became active during connection setup",
+                    ));
                 }
                 TunnelState::Error => {
                     let error = with_network_conflicts(
@@ -2608,6 +2693,8 @@ impl NativeRuntime {
         let owned_uuid = self.owned_connection_uuid.lock().await.clone();
         if let Some(owned_uuid) = owned_uuid {
             self.disconnect_owned_inner(&owned_uuid).await?;
+        } else {
+            self.clear_failed_recovery().await?;
         }
         Ok(json!({ "accepted": true }))
     }
@@ -2637,18 +2724,15 @@ impl NativeRuntime {
         self.events
             .stage("connection.disconnect", "tunnel.disconnecting", false);
         let _network_guard = self.network_write.lock().await;
-        let owned_uuid = self
-            .owned_connection_uuid
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| {
-                NativeError::new(
-                    "connection_not_owned",
-                    "The active VPN connection belongs to another Proton client",
-                )
-            })?;
-        self.disconnect_owned_inner(&owned_uuid).await?;
+        let owned_uuid = self.owned_connection_uuid.lock().await.clone();
+        if let Some(owned_uuid) = owned_uuid {
+            self.disconnect_owned_inner(&owned_uuid).await?;
+        } else if !self.clear_failed_recovery().await? {
+            return Err(NativeError::new(
+                "connection_not_owned",
+                "The active VPN connection belongs to another Proton client",
+            ));
+        }
         Ok(json!({ "accepted": true }))
     }
 
@@ -2656,11 +2740,15 @@ impl NativeRuntime {
         let owned_uuid = self.owned_connection_uuid.lock().await.clone();
         match owned_uuid {
             Some(uuid) => self.disconnect_owned_inner(&uuid).await,
-            None => Ok(()),
+            None => self.clear_failed_recovery().await.map(|_| ()),
         }
     }
 
     async fn disconnect_owned_inner(&self, uuid: &str) -> NativeResult<()> {
+        self.teardown_owned_connection(uuid, false).await
+    }
+
+    async fn teardown_owned_connection(&self, uuid: &str, retain_block: bool) -> NativeResult<()> {
         let (settings, server_ip) = {
             let state = self.state.read().await;
             (
@@ -2686,9 +2774,9 @@ impl NativeRuntime {
         let uuid_for_disconnect = uuid.to_owned();
         tokio::task::spawn_blocking(move || {
             network.disconnect_uuid(&uuid_for_disconnect)?;
-            network.reconcile_kill_switch(
+            network.finish_tunnel_protection(
                 kill_switch_mode,
-                false,
+                retain_block,
                 server_ip.as_deref(),
                 ipv6_leak_protection,
             )?;
@@ -2696,6 +2784,10 @@ impl NativeRuntime {
         })
         .await
         .map_err(join_error)??;
+        if !retain_block {
+            self.recovery_block.store(false, Ordering::Release);
+            *self.recovery_failure.write().await = None;
+        }
         self.owned_connection_uuid.lock().await.take();
         {
             let mut state = self.state.write().await;
@@ -2709,7 +2801,8 @@ impl NativeRuntime {
     }
 
     async fn cleanup_owned_connection(&self, uuid: &str) {
-        let _ = self.disconnect_owned_inner(uuid).await;
+        let retain_block = self.recovery_block.load(Ordering::Acquire);
+        let _ = self.teardown_owned_connection(uuid, retain_block).await;
     }
 
     async fn stop_local_agent(&self) {
@@ -2762,7 +2855,8 @@ impl NativeRuntime {
                 self.emit_connection(observation, None).await;
                 self.emit_features().await;
                 let attempt = self.connection_attempt.load(Ordering::SeqCst);
-                tokio::spawn(Arc::clone(self).watch_local_agent(updates, attempt));
+                let params = self.restored_recovery_params(observation).await;
+                self.start_tunnel_watch(updates, attempt, params, Default::default());
             }
             Ok(Err(error)) => {
                 self.emit_connection(observation, Some(&error.message))
@@ -2777,140 +2871,6 @@ impl NativeRuntime {
                 .await;
                 self.disconnect_after_local_agent_rejection().await;
             }
-        }
-    }
-
-    async fn watch_local_agent(
-        self: Arc<Self>,
-        mut updates: mpsc::UnboundedReceiver<AgentUpdate>,
-        attempt: u64,
-    ) {
-        let mut retry_delay = Duration::from_secs(1);
-        loop {
-            while let Some(update) = updates.recv().await {
-                match update {
-                    AgentUpdate::Status(status) => {
-                        let snapshot = AgentSnapshot::from_status(&status);
-                        let hard_jailed = snapshot.hard_jailed;
-                        let reason = snapshot
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| "The Proton VPN session was restricted".into());
-                        *self.local_agent_snapshot.write().await = snapshot;
-                        if let Ok(observation) = self.observe_blocking().await {
-                            self.emit_connection(
-                                &observation,
-                                hard_jailed.then_some(reason.as_str()),
-                            )
-                            .await;
-                        }
-                        self.emit_features().await;
-                        if hard_jailed {
-                            self.disconnect_after_local_agent_rejection().await;
-                            return;
-                        }
-                    }
-                    AgentUpdate::Error(error) => {
-                        if let Ok(observation) = self.observe_blocking().await {
-                            self.emit_connection(&observation, Some(&error)).await;
-                        }
-                    }
-                    AgentUpdate::Stopped => {
-                        break;
-                    }
-                }
-            }
-
-            if self.connection_attempt.load(Ordering::SeqCst) != attempt {
-                return;
-            }
-            let observation = match self.observe_blocking().await {
-                Ok(observation) => observation,
-                Err(_) => return,
-            };
-            if observation.state != TunnelState::Connected {
-                self.emit_connection(&observation, None).await;
-                self.emit_features().await;
-                return;
-            }
-            *self.local_agent_snapshot.write().await = AgentSnapshot::default();
-            self.emit_connection(&observation, Some("The Proton Local Agent is reconnecting"))
-                .await;
-            self.emit_features().await;
-            self.local_agent.lock().await.take();
-
-            tokio::time::sleep(retry_delay).await;
-            if self.connection_attempt.load(Ordering::SeqCst) != attempt {
-                return;
-            }
-            let observation = match self.observe_blocking().await {
-                Ok(observation) if observation.state == TunnelState::Connected => observation,
-                _ => return,
-            };
-            let reconnect = {
-                let state = self.state.read().await;
-                match (&state.session, &state.selected) {
-                    (Some(session), Some(target)) => {
-                        let tier = session.tier();
-                        let requested = (tier > 0)
-                            .then(|| connection_agent_features(&state.settings, target, tier));
-                        Some((session.clone(), target.logical.domain.clone(), requested))
-                    }
-                    _ => None,
-                }
-            };
-            let Some((session, domain, requested)) = reconnect else {
-                self.emit_connection(
-                    &observation,
-                    Some("The Proton Local Agent session could not be restored"),
-                )
-                .await;
-                return;
-            };
-
-            match local_agent::start(&domain, &session, requested).await {
-                Ok((agent, mut next_updates)) => {
-                    *self.local_agent.lock().await = Some(agent);
-                    match tokio::time::timeout(
-                        LOCAL_AGENT_READY_TIMEOUT,
-                        wait_for_local_agent_ready(&mut next_updates),
-                    )
-                    .await
-                    {
-                        Ok(Ok(snapshot)) => {
-                            *self.local_agent_snapshot.write().await = snapshot;
-                            self.emit_connection(&observation, None).await;
-                            self.emit_features().await;
-                            updates = next_updates;
-                            retry_delay = Duration::from_secs(1);
-                            continue;
-                        }
-                        Ok(Err(error)) if !error.retryable => {
-                            self.emit_connection(&observation, Some(&error.message))
-                                .await;
-                            self.disconnect_after_local_agent_rejection().await;
-                            return;
-                        }
-                        Ok(Err(error)) => {
-                            self.emit_connection(&observation, Some(&error.message))
-                                .await;
-                        }
-                        Err(_) => {
-                            self.emit_connection(
-                                &observation,
-                                Some("The Proton Local Agent reconnect timed out"),
-                            )
-                            .await;
-                        }
-                    }
-                    self.local_agent.lock().await.take();
-                }
-                Err(error) => {
-                    self.emit_connection(&observation, Some(&error.message))
-                        .await;
-                }
-            }
-            retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
         }
     }
 
@@ -2931,6 +2891,9 @@ impl NativeRuntime {
     }
 
     async fn emit_connection(&self, observation: &TunnelObservation, error: Option<&str>) {
+        let recovery_failure = self.recovery_failure.read().await;
+        let recovery_failed = recovery_failure.is_some();
+        let error = error.or(recovery_failure.as_deref());
         let local_agent = self.local_agent_snapshot.read().await.clone();
         let mut state = self.state.write().await;
         if state.selected.is_none() {
@@ -3037,13 +3000,16 @@ impl NativeRuntime {
             .hard_jailed
             .then_some(local_agent.reason_code)
             .flatten();
-        let error_code =
-            restriction_reason_code.map(|reason| local_agent_reason_code(Some(reason)));
+        let error_code = if recovery_failed {
+            Some("stale_connection")
+        } else {
+            restriction_reason_code.map(|reason| local_agent_reason_code(Some(reason)))
+        };
         self.events.emit(
             "connection",
             json!({
                 "observation_known": true,
-                "status": tunnel_state_name(observation.state),
+                "status": if recovery_failed { "error" } else { tunnel_state_name(observation.state) },
                 "profile_id": observation.profile_id,
                 "server": server,
                 "protocol": protocol,
@@ -4149,20 +4115,17 @@ fn join_error(error: tokio::task::JoinError) -> NativeError {
     .retryable(true)
 }
 
-fn with_network_conflicts(error: NativeError, conflicts: &[String]) -> NativeError {
+fn with_network_conflicts(mut error: NativeError, conflicts: &[String]) -> NativeError {
     if conflicts.is_empty() {
         return error;
     }
-    NativeError::new(
-        "network_conflict_detected",
-        "Another active VPN or tunnel interface might be preventing Proton VPN from connecting",
-    )
-    .with_details(json!({
-        "interfaces": conflicts,
-        "underlying_code": error.code,
-        "underlying_error": error.message,
-    }))
-    .retryable(true)
+    let mut details = error
+        .details
+        .take()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    details.insert("observed_tunnel_interfaces".into(), json!(conflicts));
+    error.with_details(Value::Object(details))
 }
 
 fn take_required_param(

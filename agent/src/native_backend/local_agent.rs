@@ -90,6 +90,13 @@ impl RunningAgent {
             .await
             .map_err(agent_error)
     }
+
+    pub async fn request_health(&self) -> NativeResult<()> {
+        self.listener
+            .request_status(Some(false), LOCAL_AGENT_TIMEOUT_SECONDS)
+            .await
+            .map_err(agent_error)
+    }
 }
 
 impl Drop for RunningAgent {
