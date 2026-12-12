@@ -56,8 +56,19 @@ recipe and uses the tracked `packaging/release/SOURCE_DATE_EPOCH`.
 
 Use the guided, signature-verifying installer in the [Omarchy plugin][plugin].
 It installs the matching package and configures systemd socket activation.
-Manual package downloads are available from the [0.9.11 release][release].
-The stable Arch package is `0.9.11-1`.
+Manual package downloads are available from the [0.9.12 release][release].
+The stable Arch package is `0.9.12-1`.
+
+## 0.9.12 stale tunnel recovery
+
+The backend checks the encrypted Proton Local Agent channel even with the
+panel closed. It retries a stale tunnel up to three times with the original
+profile settings and preserves the kill switch. Automatic targets try
+eligible alternatives and explicitly selected servers remain pinned.
+After the attempt limit, the backend surfaces a persistent error and an
+explicit disconnect can release the standard kill switch.
+
+See the [0.9.12 release notes](reference/RELEASE_0.9.12.md).
 
 ## 0.9.11 runtime fixes
 
@@ -173,4 +184,4 @@ Original project code is GPL-3.0-or-later. Vendored and upstream-derived files
 retain their own notices and license files; see `NOTICE.md`.
 
 [plugin]: https://github.com/48hoursnonstop/proton-vpn-omarchy
-[release]: https://github.com/48hoursnonstop/proton-vpn-omarchy-core/releases/tag/v0.9.11
+[release]: https://github.com/48hoursnonstop/proton-vpn-omarchy-core/releases/tag/v0.9.12

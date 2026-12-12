@@ -1,5 +1,5 @@
 pkgname=proton-vpn-omarchy
-pkgver=0.9.11
+pkgver=0.9.12
 pkgrel=1
 pkgdesc="Native Proton VPN backend and Rust split tunneling service for Omarchy Quattro"
 url="https://github.com/48hoursnonstop/proton-vpn-omarchy-core"
@@ -20,7 +20,7 @@ makedepends=('rust>=1.75')
 options=('!debug' '!lto')
 install=proton-vpn-omarchy.install
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('911ccb1908b13b83f79d87ff88fefa76489fcb7dd2b732b52b849de265182316')
+sha256sums=('59e2dc02afaea5b0eece640c222911d1b96a6cc9970a6dec80a09a4e18cd31f1')
 
 build() {
   cd "$pkgname-$pkgver"
