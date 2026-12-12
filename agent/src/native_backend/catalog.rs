@@ -377,8 +377,39 @@ impl ServerCatalog {
             tier,
             excluded_locations,
             device_country,
+            &[],
             super::server_validation::validate,
         )
+    }
+
+    pub(super) fn select_for_recovery(
+        &self,
+        params: &Value,
+        tier: u8,
+        excluded_locations: &[ExcludedLocation],
+        device_country: &str,
+        failed_servers: &[String],
+    ) -> NativeResult<ConnectionTarget> {
+        match self.select_validated(
+            params,
+            tier,
+            excluded_locations,
+            device_country,
+            failed_servers,
+            super::server_validation::validate,
+        ) {
+            // A pinned server or a narrow profile can have no alternative.
+            // Rebuild the original session without broadening its policy.
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "server_not_found" | "all_candidates_excluded" | "server_validation_failed"
+                ) =>
+            {
+                self.select(params, tier, excluded_locations, device_country)
+            }
+            result => result,
+        }
     }
 
     fn select_validated(
@@ -387,6 +418,7 @@ impl ServerCatalog {
         tier: u8,
         excluded_locations: &[ExcludedLocation],
         device_country: &str,
+        failed_servers: &[String],
         validate: fn(&PhysicalServer) -> NativeResult<()>,
     ) -> NativeResult<ConnectionTarget> {
         let city_states = self.city_states();
@@ -492,6 +524,11 @@ impl ServerCatalog {
                     .filter(|server| {
                         exclude_server_name.is_empty()
                             || !server.name.eq_ignore_ascii_case(&exclude_server_name)
+                    })
+                    .filter(|server| {
+                        !failed_servers
+                            .iter()
+                            .any(|name| server.name.eq_ignore_ascii_case(name))
                     })
                     .collect::<Vec<_>>();
 
@@ -806,6 +843,7 @@ mod tests {
                 tier,
                 excluded,
                 country,
+                &[],
                 super::super::server_validation::tests::validate_test,
             )
         }
@@ -833,6 +871,38 @@ mod tests {
             gateway_name: String::new(),
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn recovery_rotates_automatic_targets_without_relaxing_the_profile() {
+        let catalog = ServerCatalog {
+            expiration_time: 0.0,
+            loads_expiration_time: 0.0,
+            max_tier: 0,
+            logical_servers: vec![
+                logical("US#1", "US", FEATURE_P2P, 0.1),
+                logical("US#2", "US", 0, 0.2),
+                logical("DE#1", "DE", FEATURE_P2P, 0.3),
+                logical("US#3", "US", FEATURE_P2P, 0.4),
+            ],
+            extra: Default::default(),
+        };
+        let select = |target| {
+            catalog
+                .select_validated(
+                    &json!({"target": target}),
+                    0,
+                    &[],
+                    "",
+                    &["US#1".into()],
+                    super::super::server_validation::tests::validate_test,
+                )
+                .unwrap()
+                .logical
+                .name
+        };
+        assert_eq!(select(json!({"country_code": "US", "p2p": true})), "US#3");
+        assert_eq!(select(json!({"server_name": "US#1"})), "US#1");
     }
 
     #[test]

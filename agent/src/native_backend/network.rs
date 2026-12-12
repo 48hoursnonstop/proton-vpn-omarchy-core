@@ -199,7 +199,7 @@ impl VpnProfile {
         }
     }
 
-    fn cleanup_credentials(&self) {
+    pub(super) fn cleanup_credentials(&self) {
         if let Self::OpenVpn(profile) = self {
             let _ = fs::remove_dir_all(&profile.credential_dir);
         }
@@ -1013,7 +1013,7 @@ impl NetworkManagerBackend {
                     connection.with_proxy(NM_BUS, connection_path, Duration::from_secs(5));
                 let _ = SettingsConnection::delete(&profile_proxy);
                 profile.cleanup_credentials();
-                return Err(nm_error("activate the Proton VPN profile", error));
+                return Err(vpn_activation_error(error));
             }
         };
 
@@ -1125,6 +1125,53 @@ impl NetworkManagerBackend {
         // cannot discard it while the blocking default route is already live.
         if let Some(server_ip) = server_ip {
             self.modify_server_route(server_ip, tunnel_active)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_tunnel_protection(
+        &self,
+        mode: u8,
+        retain_block: bool,
+        server_ip: Option<&str>,
+        ipv6_leak_protection: bool,
+    ) -> NativeResult<()> {
+        if retain_block && mode != 0 {
+            // Leave the existing blocking connection up. Retiring one
+            // endpoint must not open the physical default route.
+            if let Some(ip) = server_ip {
+                self.modify_server_route(ip, false)?;
+            }
+            return Ok(());
+        }
+        self.reconcile_kill_switch(mode, false, server_ip, ipv6_leak_protection)
+    }
+
+    pub(super) fn ensure_recovery_block(&self, mode: u8) -> NativeResult<()> {
+        if mode != 0 {
+            self.ensure_full_kill_switch(mode == 2)?;
+            let connection = system_bus()?;
+            let root = connection.with_proxy(NM_BUS, NM_PATH, Duration::from_secs(5));
+            let id = if mode == 2 {
+                KILL_SWITCH_PERMANENT_CONNECTION_ID
+            } else {
+                KILL_SWITCH_CONNECTION_ID
+            };
+            let path = active_owned_connection_by_id(&connection, &root, id)?
+                .ok_or_else(kill_switch_not_ready)?;
+            let active = connection.with_proxy(NM_BUS, path, Duration::from_secs(5));
+            // ActivateConnection is asynchronous. Do not retire the VPN
+            // before the dummy connection has installed its blocking routes.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match ConnectionActive::state(&active) {
+                    Ok(2) => break,
+                    Ok(1) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    _ => return Err(kill_switch_not_ready()),
+                }
+            }
         }
         Ok(())
     }
@@ -2027,9 +2074,86 @@ fn nm_error(action: &str, error: dbus::Error) -> NativeError {
     .retryable(true)
 }
 
+fn vpn_activation_error(error: dbus::Error) -> NativeError {
+    let message = error
+        .message()
+        .unwrap_or("No activation reason was provided");
+    NativeError::new(
+        "networkmanager_error",
+        format!("NetworkManager could not activate the Proton VPN profile: {message}"),
+    )
+    .with_source(error)
+    .retryable(true)
+}
+
+fn kill_switch_not_ready() -> NativeError {
+    NativeError::new(
+        "kill_switch_not_ready",
+        "The Kill Switch could not confirm protection before VPN recovery",
+    )
+    .retryable(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a disposable NetworkManager network namespace and private D-Bus"]
+    fn recovery_retains_the_standard_block_until_explicit_stop() {
+        let parent = env::var_os("PROTON_TEST_PARENT_NETNS").expect("requires sandbox launcher");
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net").unwrap().as_os_str(),
+            parent
+        );
+        assert_eq!(
+            env::var("DBUS_SYSTEM_BUS_ADDRESS").as_deref(),
+            Ok("unix:path=/run/proton-recovery-test/dbus")
+        );
+        let route = || {
+            let result = Command::new("ip")
+                .args(["-4", "route", "get", "192.0.2.1"])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap()
+        };
+        assert!(route().contains("dev pvtest0"));
+        let network = NetworkManagerBackend;
+        network.ensure_recovery_block(1).unwrap();
+        assert!(route().contains(KILL_SWITCH_INTERFACE));
+
+        for _ in 0..3 {
+            network
+                .finish_tunnel_protection(1, true, None, true)
+                .unwrap();
+            assert!(route().contains(KILL_SWITCH_INTERFACE));
+        }
+        network
+            .finish_tunnel_protection(1, false, None, true)
+            .unwrap();
+        assert!(route().contains("dev pvtest0"));
+    }
+
+    #[test]
+    fn activation_error_keeps_networkmanagers_reason_even_with_another_interface() {
+        let err = dbus::Error::new_custom(
+            "org.freedesktop.NetworkManager.ConnectionNotActive",
+            "The base device for the VPN connection was not active.",
+        );
+        let error =
+            super::super::with_network_conflicts(vpn_activation_error(err), &["tailscale0".into()])
+                .backend_error();
+        assert_eq!(error.code, "networkmanager_error");
+        assert!(error
+            .message
+            .contains("base device for the VPN connection was not active"));
+        assert_eq!(
+            error.details.unwrap()["observed_tunnel_interfaces"],
+            json!(["tailscale0"])
+        );
+        assert!(error.retryable);
+    }
 
     #[test]
     fn wifi_security_requires_wpa_or_rsn_key_management() {
