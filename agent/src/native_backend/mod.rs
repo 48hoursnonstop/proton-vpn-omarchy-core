@@ -2381,11 +2381,13 @@ impl NativeRuntime {
         let current = self.observe_blocking().await?;
         self.check_connection_attempt(attempt)?;
         let owned_uuid = self.owned_connection_uuid.lock().await.clone();
-        let replacement = replacement_connection_uuid(&current, owned_uuid.as_deref())?;
-        let retaining_block =
-            !budget.failed_servers.is_empty() || self.recovery_block.load(Ordering::Acquire);
-        if !budget.failed_servers.is_empty() {
+        let recovering = !budget.failed_servers.is_empty();
+        let retaining_block = recovering || self.recovery_block.load(Ordering::Acquire);
+        let replacement = replacement_connection_uuid(&current, owned_uuid.as_deref())?
+            .or_else(|| if recovering { owned_uuid } else { None });
+        if recovering {
             budget.record_failed_server(target.logical.name.clone());
+            self.ensure_recovery_protection(&global_settings).await?;
         }
         if let Some(uuid) = replacement {
             // Profile, recent and location selection are replacement actions in
@@ -2393,7 +2395,7 @@ impl NativeRuntime {
             // still refusing to tear down a tunnel owned by another client.
             self.events
                 .stage("connection.connect", "tunnel.disconnecting", true);
-            if retaining_block {
+            if retaining_block && !recovering {
                 self.ensure_recovery_protection(&global_settings).await?;
             }
             self.check_connection_attempt(attempt)?;

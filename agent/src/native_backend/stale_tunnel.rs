@@ -189,6 +189,11 @@ impl NativeRuntime {
         }
         if let Ok(observation) = self.observe_blocking().await {
             let known_uuid = self.owned_connection_uuid.lock().await.clone();
+            if observation.state != TunnelState::Disconnected
+                && (!observation.owned || observation.uuid != known_uuid)
+            {
+                return;
+            }
             if observation.owned && observation.uuid == known_uuid {
                 if let Some(uuid) = known_uuid {
                     let settings = self.state.read().await.settings.clone();
@@ -219,13 +224,13 @@ impl NativeRuntime {
         self.check_connection_attempt(attempt)?;
         let observation = self.observe_blocking().await?;
         let owned_uuid = self.owned_connection_uuid.lock().await.clone();
-        if observation.state == TunnelState::Disconnected
-            || !observation.owned
-            || observation.uuid.is_none()
-            || observation.uuid != owned_uuid
+        if owned_uuid.is_none()
+            || (observation.state != TunnelState::Disconnected
+                && (!observation.owned || observation.uuid != owned_uuid))
         {
-            // An actual drop or external replacement belongs to the existing
-            // observer. Never recover a tunnel owned by another client.
+            // A stale channel can close just as NetworkManager loses the
+            // link. The last owned UUID still identifies our attempt in that
+            // case. An active tunnel from another client is out of scope.
             return Err(NativeError::new(
                 "connection_cancelled",
                 "The owned tunnel changed",
